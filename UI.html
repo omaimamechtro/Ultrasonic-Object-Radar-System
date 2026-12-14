@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ultrasonic Security Radar — Live UI</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #060d08;
+      color: #39ff14;
+      font-family: 'Courier New', Courier, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 16px;
+    }
+    header {
+      width: 100%;
+      max-width: 900px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border: 1px solid #164a22;
+      background: #0a170e;
+      padding: 12px 18px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 1.15rem; letter-spacing: 1.5px; }
+    button {
+      background: #0f2e17;
+      color: #39ff14;
+      border: 1px solid #39ff14;
+      padding: 8px 16px;
+      font-family: inherit;
+      font-weight: bold;
+      cursor: pointer;
+      border-radius: 4px;
+      transition: 0.2s;
+    }
+    button:hover { background: #39ff14; color: #060d08; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    canvas {
+      background: #040906;
+      border: 1px solid #164a22;
+      border-radius: 6px;
+      box-shadow: 0 0 25px rgba(57, 255, 20, 0.08);
+      max-width: 100%;
+    }
+    .telemetry {
+      width: 100%;
+      max-width: 900px;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .card {
+      background: #0a170e;
+      border: 1px solid #164a22;
+      border-radius: 6px;
+      padding: 12px;
+      text-align: center;
+    }
+    .label { font-size: 0.75rem; color: #7bc98a; margin-bottom: 4px; }
+    .value { font-size: 1.35rem; font-weight: bold; }
+    .alert-red { color: #ff3b3b; text-shadow: 0 0 8px rgba(255, 59, 59, 0.6); }
+    .alert-crit { color: #ff2a2a; animation: blink 0.6s infinite alternate; }
+    @keyframes blink { from { opacity: 1; } to { opacity: 0.35; } }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>ULTRASONIC SECURITY RADAR // LIVE DISPLAY</h1>
+    <div>
+      <button id="connectBtn">CONNECT ESP32 (COM3)</button>
+      <button id="clearBtn">CLEAR BLIPS</button>
+    </div>
+  </header>
+
+  <canvas id="radarCanvas" width="900" height="500"></canvas>
+
+  <div class="telemetry">
+    <div class="card">
+      <div class="label">STATUS</div>
+      <div class="value" id="statusVal">OFFLINE</div>
+    </div>
+    <div class="card">
+      <div class="label">SERVO ANGLE</div>
+      <div class="value" id="angleVal">90°</div>
+    </div>
+    <div class="card">
+      <div class="label">DISTANCE</div>
+      <div class="value" id="distVal">-- cm</div>
+    </div>
+    <div class="card">
+      <div class="label">SECURITY ZONE</div>
+      <div class="value" id="zoneVal">STANDBY</div>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("radarCanvas");
+    const ctx = canvas.getContext("2d");
+    const connectBtn = document.getElementById("connectBtn");
+    const clearBtn = document.getElementById("clearBtn");
+
+    const MAX_RANGE_CM = 200; // Matches your ESP32 MAX_RANGE_CM
+    const RED_ZONE_CM = 100;  // Matches LED_SWITCH_CM
+    const CRIT_ZONE_CM = 30;  // Matches ALERT_CM
+
+    let currentAngle = 90;
+    let currentDist = -1;
+    let blips = []; // Stores recent detections for fading trail
+
+    clearBtn.addEventListener("click", () => { blips = []; });
+
+    // Connect to ESP32 via Web Serial API (115200 baud)
+    connectBtn.addEventListener("click", async () => {
+      if (!("serial" in navigator)) {
+        alert("Web Serial is not supported in this browser. Please open this file in Chrome or Edge.");
+        return;
+      }
+      try {
+        const port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+
+        document.getElementById("statusVal").textContent = "ONLINE";
+        connectBtn.disabled = true;
+        connectBtn.textContent = "CONNECTED";
+
+        const decoder = new TextDecoderStream();
+        port.readable.pipeTo(decoder.writable);
+        const reader = decoder.readable.getReader();
+
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const lines = buffer.split("\n");
+          buffer = lines.pop(); // Keep incomplete line in buffer
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line.includes(",")) {
+              const [angStr, distStr] = line.split(",");
+              const ang = parseInt(angStr, 10);
+              const dist = parseFloat(distStr);
+
+              if (!isNaN(ang) && !isNaN(dist)) {
+                currentAngle = ang;
+                currentDist = dist;
+                updateTelemetry(ang, dist);
+
+                if (dist > 0 && dist <= MAX_RANGE_CM) {
+                  blips.push({ angle: ang, dist: dist, time: Date.now() });
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {
+        console.error(err);
+        document.getElementById("statusVal").textContent = "ERROR";
+      }
+    });
+
+    function updateTelemetry(angle, dist) {
+      document.getElementById("angleVal").textContent = `${angle}°`;
+      const distEl = document.getElementById("distVal");
+      const zoneEl = document.getElementById("zoneVal");
+
+      zoneEl.className = "value";
+
+      if (dist < 0) {
+        distEl.textContent = "CLEAR";
+        zoneEl.textContent = "SAFE / CLEAR";
+      } else {
+        distEl.textContent = `${dist.toFixed(1)} cm`;
+        if (dist < CRIT_ZONE_CM) {
+          zoneEl.textContent = "CRITICAL (!)";
+          zoneEl.classList.add("alert-crit");
+        } else if (dist < RED_ZONE_CM) {
+          zoneEl.textContent = "RED ALERT";
+          zoneEl.classList.add("alert-red");
+        } else {
+          zoneEl.textContent = "GREEN ZONE";
+        }
+      }
+    }
+
+    function drawRadar() {
+      const w = canvas.width;
+      const h = canvas.height;
+      const cx = w / 2;
+      const cy = h - 35;
+      const maxRadius = Math.min(w * 0.46, h - 65);
+
+      // Clear background
+      ctx.fillStyle = "#040906";
+      ctx.fillRect(0, 0, w, h);
+
+      // Draw range rings (50cm, 100cm, 150cm, 200cm)
+      ctx.lineWidth = 1.2;
+      for (let r = 1; r <= 4; r++) {
+        const radius = (maxRadius / 4) * r;
+        const cmLabel = (MAX_RANGE_CM / 4) * r;
+        ctx.strokeStyle = cmLabel === 100 ? "rgba(255, 75, 75, 0.35)" : "rgba(57, 255, 20, 0.25)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, Math.PI, 2 * Math.PI);
+        ctx.stroke();
+
+        // Range distance labels
+        ctx.fillStyle = "#56a868";
+        ctx.font = "12px Courier New";
+        ctx.fillText(`${cmLabel}cm`, cx + radius - 38, cy - 6);
+      }
+
+      // Draw angle radial lines (15° to 165° every 30°)
+      const angles = [15, 30, 60, 90, 120, 150, 165];
+      angles.forEach((deg) => {
+        const rad = (deg * Math.PI) / 180;
+        const x = cx + maxRadius * Math.cos(rad);
+        const y = cy - maxRadius * Math.sin(rad);
+
+        ctx.strokeStyle = "rgba(57, 255, 20, 0.2)";
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+
+        const lx = cx + (maxRadius + 18) * Math.cos(rad) - 12;
+        const ly = cy - (maxRadius + 14) * Math.sin(rad);
+        ctx.fillStyle = "#7bc98a";
+        ctx.fillText(`${deg}°`, lx, ly);
+      });
+
+      // Draw base line
+      ctx.strokeStyle = "#39ff14";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx - maxRadius - 15, cy);
+      ctx.lineTo(cx + maxRadius + 15, cy);
+      ctx.stroke();
+
+      // Draw fading detected object blips (last 3.5 seconds)
+      const now = Date.now();
+      blips = blips.filter((b) => now - b.time < 3500);
+
+      blips.forEach((b) => {
+        const age = (now - b.time) / 3500;
+        const alpha = 1 - age;
+        const rad = (b.angle * Math.PI) / 180;
+        const r = (b.dist / MAX_RANGE_CM) * maxRadius;
+        const bx = cx + r * Math.cos(rad);
+        const by = cy - r * Math.sin(rad);
+
+        // Red dot if < 100cm, bright green if >= 100cm
+        const isDanger = b.dist < RED_ZONE_CM;
+        ctx.fillStyle = isDanger
+          ? `rgba(255, 45, 45, ${alpha})`
+          : `rgba(57, 255, 20, ${alpha})`;
+
+        ctx.beginPath();
+        ctx.arc(bx, by, isDanger ? 7 : 5, 0, 2 * Math.PI);
+        ctx.fill();
+      });
+
+      // Draw live sweeping beam
+      const sweepRad = (currentAngle * Math.PI) / 180;
+      const sx = cx + maxRadius * Math.cos(sweepRad);
+      const sy = cy - maxRadius * Math.sin(sweepRad);
+
+      const grad = ctx.createLinearGradient(cx, cy, sx, sy);
+      grad.addColorStop(0, "rgba(57, 255, 20, 0.15)");
+      grad.addColorStop(1, "rgba(57, 255, 20, 0.95)");
+
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+
+      requestAnimationFrame(drawRadar);
+    }
+
+    drawRadar();
+  </script>
+</body>
+</html>
